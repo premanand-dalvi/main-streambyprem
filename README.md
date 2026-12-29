@@ -17,11 +17,13 @@
 - [Overview & Key Features](#overview--key-features)
 - [Architecture](#architecture)
 - [Repository Structure](#repository-structure)
+- [AWS Pre-Setup Checklist (All Services in Order)](#aws-pre-setup-checklist-all-services-in-order)
 - [AWS Prerequisites](#aws-prerequisites)
 - [Step 1 — Provision Amazon RDS (MySQL)](#step-1--provision-amazon-rds-mysql)
 - [Step 2 — Launch & Prepare AWS EC2](#step-2--launch--prepare-aws-ec2)
 - [Step 3 — Build & Run Containers on EC2](#step-3--build--run-containers-on-ec2)
 - [Step 4 — Verify Health & Open the App](#step-4--verify-health--open-the-app)
+- [Attach Amazon S3 to `video-service` (Complete Guide)](#attach-amazon-s3-to-video-service-complete-guide)
 - [Step 5 — Push Images to Amazon ECR & Deploy to ECS Fargate](#step-5--push-images-to-amazon-ecr--deploy-to-ecs-fargate)
 - [Kubernetes / EKS Deployment](#kubernetes--eks-deployment)
 - [Environment Variables Reference](#environment-variables-reference)
@@ -97,6 +99,32 @@
 ├── .env.example                  # Sample environment variables (never commit real secrets)
 └── README.md
 ```
+
+---
+
+## AWS Pre-Setup Checklist (All Services in Order)
+
+Follow this order before starting the containers so every AWS service connects cleanly on the first try:
+
+| Order | AWS Service | Key Configuration | Security / Verification |
+| :--- | :--- | :--- | :--- |
+| **1** | **Region & VPC** | Pick one region for everything (e.g. `ap-south-1` Mumbai). Use the same VPC for EC2, RDS, and ALB/ECS. | Never split EC2 and RDS across different VPCs unless peering is configured. |
+| **2** | **Security Groups** | Create 3 groups: `streamverse-ec2-sg`, `streamverse-rds-sg`, and *(optional)* `streamverse-alb-sg`. | See exact port rules below. Never open `3306`, `8081`, or `8082` to `0.0.0.0/0`. |
+| **3** | **Amazon RDS (MySQL 8.4)** | `db.t3.micro`, storage `gp3`, **Public access = No**, attach `streamverse-rds-sg`. | Test from EC2 with `nc -zv <RDS_ENDPOINT> 3306`. |
+| **4** | **Amazon S3** | Create bucket `streamverse-media-<unique-id>`, keep **Block all public access = ON**, add CORS rule. | Videos/thumbnails stay private and are served via presigned URLs or CloudFront OAC. |
+| **5** | **IAM Role (No Access Keys!)** | Create IAM Role (`streamverse-ec2-s3-role`) with least-privilege S3 policy (plus ECR/Secrets read if used). | Attach directly to EC2 (**Actions → Security → Modify IAM role**) or as ECS Task Role. |
+| **6** | **AWS Secrets Manager** *(recommended)* | Store `DB_PASSWORD` and optional `GEMINI_API_KEY` as secrets instead of plain `.env` files. | Grant the IAM Role `secretsmanager:GetSecretValue` only on those specific secrets. |
+| **7** | **EC2 Host** | Ubuntu 22.04/24.04 LTS (`t3.small` recommended), 20–30 GB `gp3` root volume, attach `streamverse-ec2-sg` + IAM Role. | Verify role works: `aws sts get-caller-identity` and `aws s3 ls s3://<YOUR_BUCKET>`. |
+| **8** | **Optional: ALB + ACM + Route 53** | Point your domain to an Application Load Balancer with a free **ACM TLS certificate** on port `443`. | Redirect HTTP `80` → HTTPS `443` and forward traffic internally to port `80` of the frontend. |
+
+**Exact Security Group Inbound Rules:**
+
+| Security Group | Inbound Port | Source | Purpose |
+| :--- | :--- | :--- | :--- |
+| `streamverse-ec2-sg` | `TCP 22` | **My IP** | SSH access for setup |
+| `streamverse-ec2-sg` | `TCP 80` | `0.0.0.0/0` (or `streamverse-alb-sg` if using ALB) | Public Nginx frontend |
+| `streamverse-ec2-sg` | `TCP 443` | `0.0.0.0/0` | HTTPS (if terminating TLS on EC2/ALB) |
+| `streamverse-rds-sg` | `TCP 3306` | **`streamverse-ec2-sg`** *(Security Group ID)* | Private MySQL JDBC from backend only |
 
 ---
 
@@ -248,6 +276,170 @@ http://<EC2_PUBLIC_IP>
 
 ---
 
+## Attach Amazon S3 to `video-service` (Complete Guide)
+
+By default, `video-service` writes uploads to local disk (`UPLOAD_DIR=/app/uploads` backed by a Docker volume). To store and stream videos & custom thumbnails durably in **Amazon S3** (recommended before scaling beyond one EC2 instance), complete the AWS setup and backend wiring below.
+
+### Part A — Create & Configure the S3 Bucket
+1. Open **AWS Console → S3 → Create bucket**.
+2. Choose a globally unique name (e.g., `streamverse-media-yourname-2025`) in the **same region** as EC2/RDS (`ap-south-1`).
+3. Leave **Block all public access** turned **ON** (do **not** make your bucket public).
+4. Enable **Default encryption** (`SSE-S3` / Amazon S3 managed keys) and click **Create bucket**.
+5. Open your new bucket → **Permissions → Cross-origin resource sharing (CORS) → Edit**, and add:
+   ```json
+   [
+     {
+       "AllowedHeaders": ["*"],
+       "AllowedMethods": ["GET", "PUT", "HEAD"],
+       "AllowedOrigins": ["http://<EC2_PUBLIC_IP>", "https://<YOUR_DOMAIN>"],
+       "ExposeHeaders": ["ETag", "Content-Length", "Content-Range"],
+       "MaxAgeSeconds": 3000
+     }
+   ]
+   ```
+
+### Part B — Create Least-Privilege IAM Policy & Role (No Access Keys!)
+1. Open **AWS Console → IAM → Policies → Create policy → JSON**:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:ListBucket"],
+         "Resource": "arn:aws:s3:::streamverse-media-yourname-2025"
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:::streamverse-media-yourname-2025/*"
+       }
+     ]
+   }
+   ```
+   Save it as `StreamVerseVideoS3Policy`.
+2. Open **IAM → Roles → Create role → AWS service → EC2** *(or **Elastic Container Service Task** if running on Fargate)*.
+3. Attach `StreamVerseVideoS3Policy` and name the role `streamverse-ec2-s3-role`.
+4. Open **EC2 → Instances → Select your instance → Actions → Security → Modify IAM role**, pick `streamverse-ec2-s3-role`, and save.
+5. Verify on EC2 (no `aws configure` keys needed!):
+   ```bash
+   sudo apt-get install -y awscli
+   aws sts get-caller-identity
+   aws s3 ls s3://streamverse-media-yourname-2025
+   ```
+
+### Part C — Wire AWS SDK v2 into `video-service`
+1. Add AWS SDK for Java v2 (`s3` module) inside `video-service/pom.xml` `<dependencies>`:
+   ```xml
+   <dependency>
+       <groupId>software.amazon.awssdk</groupId>
+       <artifactId>s3</artifactId>
+       <version>2.29.0</version>
+   </dependency>
+   ```
+2. Add optional S3 settings to `video-service/src/main/resources/application.properties`:
+   ```properties
+   aws.s3.bucket=${S3_BUCKET:}
+   aws.s3.region=${AWS_REGION:ap-south-1}
+   ```
+3. Create `video-service/src/main/java/com/streamverse/video/S3StorageService.java`:
+   ```java
+   package com.streamverse.video;
+
+   import org.springframework.beans.factory.annotation.Value;
+   import org.springframework.stereotype.Service;
+   import org.springframework.web.multipart.MultipartFile;
+   import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+   import software.amazon.awssdk.core.sync.RequestBody;
+   import software.amazon.awssdk.regions.Region;
+   import software.amazon.awssdk.services.s3.S3Client;
+   import software.amazon.awssdk.services.s3.model.*;
+   import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+   import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+
+   import java.io.IOException;
+   import java.time.Duration;
+
+   @Service
+   public class S3StorageService {
+       private final String bucket;
+       private final S3Client s3Client;
+       private final S3Presigner presigner;
+
+       public S3StorageService(
+               @Value("${aws.s3.bucket:}") String bucket,
+               @Value("${aws.s3.region:ap-south-1}") String region) {
+           this.bucket = bucket;
+           Region awsRegion = Region.of(region);
+           this.s3Client = S3Client.builder()
+               .region(awsRegion)
+               .credentialsProvider(DefaultCredentialsProvider.create())
+               .build();
+           this.presigner = S3Presigner.builder()
+               .region(awsRegion)
+               .credentialsProvider(DefaultCredentialsProvider.create())
+               .build();
+       }
+
+       public boolean isEnabled() {
+           return bucket != null && !bucket.isBlank();
+       }
+
+       public String upload(String key, MultipartFile file) throws IOException {
+           PutObjectRequest req = PutObjectRequest.builder()
+               .bucket(bucket)
+               .key(key)
+               .contentType(file.getContentType())
+               .build();
+           s3Client.putObject(req, RequestBody.fromInputStream(file.getInputStream(), file.getSize()));
+           return key; // Store this S3 key in RDS (e.g. "videos/123_clip.mp4")
+       }
+
+       public String createPresignedGetUrl(String key, Duration ttl) {
+           GetObjectRequest getReq = GetObjectRequest.builder()
+               .bucket(bucket)
+               .key(key)
+               .build();
+           GetObjectPresignRequest presignReq = GetObjectPresignRequest.builder()
+               .signatureDuration(ttl)
+               .getObjectRequest(getReq)
+               .build();
+           return presigner.presignGetObject(presignReq).url().toString();
+       }
+
+       public void delete(String key) {
+           s3Client.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());
+       }
+   }
+   ```
+4. In `VideoController.java`:
+   - On **upload**: call `s3StorageService.upload("videos/" + safeFilename, file)` (and `"thumbnails/" + safeThumbName` for cover art) and store the S3 object key in RDS instead of local path.
+   - On **playback / download**: generate a short-lived signed URL with `s3StorageService.createPresignedGetUrl(key, Duration.ofMinutes(30))` and return it to the browser (S3 natively supports `HTTP 206 Range` seeking out of the box!).
+   - On **delete**: call `s3StorageService.delete(key)`.
+5. Rebuild `video-service` and pass `S3_BUCKET` and `AWS_REGION` when starting the container:
+   ```bash
+   docker build -t video-backend:v2 ./video-service
+   docker stop video-cont && docker rm video-cont
+
+   docker run -d \
+     --name video-cont \
+     --network streamverse-net \
+     --network-alias video-service \
+     --restart unless-stopped \
+     -e DB_HOST="$DB_HOST" \
+     -e DB_PORT="$DB_PORT" \
+     -e DB_NAME_VIDEO="$DB_NAME_VIDEO" \
+     -e DB_USERNAME="$DB_USERNAME" \
+     -e DB_PASSWORD="$DB_PASSWORD" \
+     -e S3_BUCKET="streamverse-media-yourname-2025" \
+     -e AWS_REGION="ap-south-1" \
+     video-backend:v2
+   ```
+
+> **Tip (Free Tier & Performance):** Put **Amazon CloudFront** with **Origin Access Control (OAC)** in front of your private S3 bucket when you have heavy traffic — CloudFront caches video chunks globally and lowers S3 egress costs. On ECS Fargate, assign `streamverse-ec2-s3-role` as the **Task Role** (not just the Execution Role).
+
+---
+
 ## Step 5 — Push Images to Amazon ECR & Deploy to ECS Fargate
 
 When moving beyond a single EC2 host to managed containers:
@@ -310,7 +502,9 @@ kubectl get pods,svc -n streamverse
 | `DB_NAME_VIDEO` | `video-service` | `streamverse_video_db` | Video catalog database name |
 | `DB_USERNAME` | `auth`, `video` | `admin` | Database username |
 | `DB_PASSWORD` | `auth`, `video` | *(empty)* | Database password (pass via env / Secrets Manager) |
-| `UPLOAD_DIR` | `video-service` | `/app/uploads` | Directory for uploaded video & thumbnail files |
+| `UPLOAD_DIR` | `video-service` | `/app/uploads` | Local disk directory for uploads when S3 is disabled |
+| `S3_BUCKET` | `video-service` | *(empty)* | Amazon S3 bucket name for durable video & thumbnail storage |
+| `AWS_REGION` | `video-service` | `ap-south-1` | AWS region of the S3 bucket |
 | `RAZORPAY_KEY_ID` | `auth-service` | *(optional)* | Razorpay Key ID (omit to keep test checkout mode) |
 | `RAZORPAY_KEY_SECRET` | `auth-service` | *(optional)* | Razorpay Key Secret (server-side only) |
 
