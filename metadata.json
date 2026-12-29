@@ -1,0 +1,6 @@
+{
+  "name": "StreamVerse",
+  "description": "Full-stack video streaming platform combining Netflix Originals, YouTube long-form videos, and Instagram Reels with user auth, uploads, quality gating, and creator profiles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
