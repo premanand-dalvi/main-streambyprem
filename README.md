@@ -217,44 +217,82 @@ Complete these items in order before starting the containers so every AWS servic
 
 ## Step 2 — Attach Persistent Media Storage (Amazon EFS or EBS)
 
-Choose the option that matches your deployment scale — **both work with zero code changes in `video-service`**:
+**Is EFS mandatory? No.** `video-service` simply writes uploaded videos and thumbnails to `/app/uploads`. Pick the simplest storage option for your deployment — **zero code changes required**:
 
-### Option A — Amazon EFS (Recommended for Multi-EC2 / ECS Fargate / EKS)
+| Deployment Setup | Recommended Storage | Needs Manual Mounting? |
+| :--- | :--- | :--- |
+| **Single EC2 (Easiest)** | **Docker Named Volume (`streamverse-uploads`)** on EBS `gp3` | **No** — 1 line in Docker / Compose |
+| **Multi-EC2 with EFS** | **Amazon EFS** via EC2 Launch Wizard (*Add shared file system*) | **No** — AWS auto-mounts it at `/mnt/efs/fs1` |
+| **ECS Fargate / EKS** | **Amazon EFS** selected from Task Definition dropdown | **No** — mounted at `/app/uploads` |
 
+---
+
+### Option A — Docker Named Volume on EBS `gp3` (Best & Easiest for Single EC2)
+
+No `nfs-common`, no `mount`, no `/etc/fstab`, and no extra Security Group port `2049`:
+
+- **With `docker-compose.yml`** (already configured in this repo):
+  ```bash
+  docker compose up -d --build
+  ```
+- **With plain `docker run`:** pass this single flag to `video-service`:
+  ```bash
+  -v streamverse-uploads:/app/uploads
+  ```
+- **Verify anytime:**
+  ```bash
+  docker volume ls   # shows streamverse-uploads
+  ```
+  Uploaded videos and custom thumbnails persist even when you remove or rebuild the `video-service` container.
+
+---
+
+### Option B — Amazon EFS via AWS Console (Zero Manual Commands)
+
+Use this when running **multiple EC2 instances or ECS tasks** so every container shares the exact same uploaded media folder.
+
+#### 1. On EC2 (Auto-Mount via Launch Wizard)
 1. Open **AWS Console → EFS → Create file system**.
-2. Enter name `streamverse-media`, select your **EC2 VPC**, and click **Create**.
-3. Open **streamverse-media → Network → Manage** and attach **`streamverse-efs-sg`** (allowing inbound `NFS / TCP 2049` from your EC2 / ECS Security Group).
-4. Copy the file system DNS name (e.g., `fs-0123456789abcdef.efs.ap-south-1.amazonaws.com`).
-5. Mount it on EC2 and enable auto-mount across reboots:
+2. Enter name **`streamverse-media`**, select your **EC2 VPC**, and click **Create**.
+3. Open **AWS Console → EC2 → Launch instance**.
+4. Scroll to **Configure storage → File systems → Edit → Add shared file system**.
+5. Select **`streamverse-media`** and keep **Automatically create and attach security groups** checked *(AWS opens port `2049` and configures auto-mount on boot automatically)*.
+6. Note the mount path shown by AWS (typically **`/mnt/efs/fs1`**), then launch the instance.
+7. Run `video-service` pointing `/app/uploads` to that path:
    ```bash
-   sudo apt-get update -y && sudo apt-get install -y nfs-common
-   sudo mkdir -p /mnt/efs
-
-   export EFS_DNS="<YOUR_EFS_DNS_NAME>"
-   sudo mount -t nfs4 -o nfsvers=4.1 "${EFS_DNS}:/" /mnt/efs
-
-   # Persist mount across EC2 restarts
-   echo "${EFS_DNS}:/ /mnt/efs nfs4 defaults,_netdev 0 0" | sudo tee -a /etc/fstab
-
-   # Verify
-   df -h /mnt/efs
-   ```
-6. Mount `/mnt/efs` into `video-service`:
-   ```bash
-   -v /mnt/efs:/app/uploads
+   -v /mnt/efs/fs1:/app/uploads
    ```
 
-### Option B — Amazon EBS `gp3` / Docker Volume (Fastest for Single EC2)
+#### 2. On ECS Fargate (Dropdown Only)
+1. Ensure the EFS Security Group allows inbound **`NFS (TCP 2049)`** from your ECS Security Group.
+2. Open your **Task Definition → Storage → Volumes → Add volume**:
+   - **Volume type:** `EFS`
+   - **File system ID:** select **`streamverse-media`**
+3. Inside the **`video-service`** container → **Mount points**:
+   - **Source volume:** select the EFS volume you added
+   - **Container path:** `/app/uploads`
 
-For a single EC2 host, a named Docker volume on EC2's `gp3` SSD delivers maximum throughput with zero network overhead:
+<details>
+<summary><strong>Advanced: Manual EFS Mount CLI (for an already-running EC2 instance)</strong></summary>
+
+If your EC2 instance is already launched and you cannot use the Launch Wizard, mount EFS manually over NFSv4.1 (make sure `streamverse-efs-sg` allows inbound `TCP 2049` from `streamverse-ec2-sg`):
 
 ```bash
-docker volume create streamverse-uploads
-# Mount into video-service:
--v streamverse-uploads:/app/uploads
+sudo apt-get update -y && sudo apt-get install -y nfs-common
+sudo mkdir -p /mnt/efs
+
+export EFS_DNS="<YOUR_EFS_DNS_NAME>"
+sudo mount -t nfs4 -o nfsvers=4.1 "${EFS_DNS}:/" /mnt/efs
+
+# Persist mount across EC2 restarts
+echo "${EFS_DNS}:/ /mnt/efs nfs4 defaults,_netdev 0 0" | sudo tee -a /etc/fstab
+
+# Verify and mount into video-service
+df -h /mnt/efs
+# -v /mnt/efs:/app/uploads
 ```
 
-> When storage grows beyond the root disk, attach an extra **EBS `gp3` volume** via **EC2 → Volumes**, mount it at `/mnt/uploads`, and pass `-v /mnt/uploads:/app/uploads`.
+</details>
 
 ---
 
