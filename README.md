@@ -14,6 +14,10 @@ Full-stack microservices streaming platform built with **React**, **Nginx**, **S
   <img alt="Containers" src="https://img.shields.io/badge/Containers-Docker_+_Nginx_1.27-141418?style=flat-square&logo=docker&logoColor=d9a441" />
 </p>
 
+<p>
+  <a href="https://main-streambyprem-1.onrender.com"><strong>Live Demo → https://main-streambyprem-1.onrender.com</strong></a>
+</p>
+
 <img src="./frontend/public/images/streamverse-preview.jpg" alt="StreamVerse Editorial Cinema Interface" width="100%" />
 
 </div>
@@ -112,7 +116,7 @@ Every title in the default catalog is a genuine open-license film with bespoke w
                     └────────────────────────────────┘  └──────────────────┘
 ```
 
-- **Why Nginx reverse proxy?** All browser API requests go to the same origin (`/api/auth/`, `/api/videos/`, `/api/payments/`). Nginx forwards them internally over the Docker bridge network (`streamverse-net`) or ECS Service Connect aliases — eliminating CORS issues and hardcoded EC2 IPs in the frontend build.
+- **Why Nginx reverse proxy?** All browser API requests go to the same origin (`/api/auth`, `/api/videos`, `/api/payments`). Location blocks omit trailing slashes so **Spring Boot 3.2.5** receives exact paths (avoiding `301 → 404` on `/api/videos`). Nginx forwards requests internally over `streamverse-net` — eliminating CORS issues and hardcoded EC2 IPs in the frontend build.
 
 ---
 
@@ -134,17 +138,24 @@ StreamVerse uses **Amazon EFS** (for multi-instance/ECS/EKS deployments) and **A
 
 ```text
 .
-├── auth-service/                 # Spring Boot authentication & user profile service (port 8081)
+├── auth-service/                 # Spring Boot auth, profile & payments service (port 8081)
 │   ├── Dockerfile                # Multi-stage Maven 17 build -> Eclipse Temurin 17 JRE runtime
 │   ├── pom.xml
-│   └── src/main/resources/application.properties
+│   └── src/main/java/com/streamverse/auth/
+│       ├── AuthController.java   # Salted signup/login, Bearer token, /me, /logout, /profile
+│       ├── PaymentController.java # Plans config, sandbox checkout orders & verify
+│       ├── TokenUtil.java        # HMAC-SHA256 stateless token signer & verifier
+│       └── User.java             # JPA entity synced to Amazon RDS MySQL
 ├── video-service/                # Spring Boot video catalog, upload & streaming service (port 8082)
 │   ├── Dockerfile                # Multi-stage Maven 17 build -> Eclipse Temurin 17 JRE runtime
 │   ├── pom.xml
-│   └── src/main/resources/application.properties
+│   └── src/main/java/com/streamverse/video/
+│       ├── VideoController.java  # 4 open-license films, dual video+thumbnail upload, streaming
+│       ├── TokenUtil.java        # HMAC-SHA256 Bearer token verifier
+│       └── VideoItem.java        # JPA entity synced to Amazon RDS MySQL
 ├── frontend/                     # React + Vite + Tailwind frontend served by Nginx (port 80)
 │   ├── Dockerfile                # Multi-stage Node 20 build -> nginx:1.27-alpine
-│   ├── nginx.conf                # Reverse proxy for /api/auth/, /api/payments/, /api/videos/
+│   ├── nginx.conf                # Reverse proxy for /api/auth, /api/payments, /api/videos
 │   ├── public/images/            # Editorial posters & README preview visuals
 │   └── src/
 ├── k8s/                          # Kubernetes manifests (Namespace, Deployments, Services)
@@ -152,6 +163,7 @@ StreamVerse uses **Amazon EFS** (for multi-instance/ECS/EKS deployments) and **A
 │   ├── 01-auth-service.yaml
 │   ├── 02-video-service.yaml
 │   └── 03-frontend.yaml
+├── docker-compose.yml            # One-command stack (auth-service, video-service, frontend)
 ├── .env.example                  # Sample environment variables (never commit real secrets)
 └── README.md
 ```
@@ -284,52 +296,49 @@ export UPLOAD_HOST_PATH="/mnt/efs"   # or "streamverse-uploads" for Docker volum
 
 Every Dockerfile is a self-contained **multi-stage build**, so Java, Maven, and Node do not need to be installed on the EC2 host.
 
+Create `/opt/streamverse/.env` once on the server (never commit this file or leave trailing spaces after values):
+
 ```bash
-# 1. Create a private Docker bridge network for internal DNS aliases
-docker network create streamverse-net 2>/dev/null || true
-
-# 2. Build the three production images
-docker build -t auth-backend:v1 ./auth-service
-docker build -t video-backend:v1 ./video-service
-docker build -t streamverse-frontend:v1 ./frontend
-
-# 3. Run auth-service (internal port 8081)
-docker run -d \
-  --name auth-cont \
-  --network streamverse-net \
-  --network-alias auth-service \
-  --restart unless-stopped \
-  -e DB_HOST="$DB_HOST" \
-  -e DB_PORT="$DB_PORT" \
-  -e DB_NAME_AUTH="$DB_NAME_AUTH" \
-  -e DB_USERNAME="$DB_USERNAME" \
-  -e DB_PASSWORD="$DB_PASSWORD" \
-  auth-backend:v1
-
-# 4. Run video-service (internal port 8082) backed by Amazon EFS (/mnt/efs) or Docker volume
-docker run -d \
-  --name video-cont \
-  --network streamverse-net \
-  --network-alias video-service \
-  --restart unless-stopped \
-  -v "${UPLOAD_HOST_PATH}:/app/uploads" \
-  -e DB_HOST="$DB_HOST" \
-  -e DB_PORT="$DB_PORT" \
-  -e DB_NAME_VIDEO="$DB_NAME_VIDEO" \
-  -e DB_USERNAME="$DB_USERNAME" \
-  -e DB_PASSWORD="$DB_PASSWORD" \
-  video-backend:v1
-
-# 5. Run Nginx frontend (public port 80)
-docker run -d \
-  --name frontend-cont \
-  --network streamverse-net \
-  --restart unless-stopped \
-  -p 80:80 \
-  streamverse-frontend:v1
+sudo mkdir -p /opt/streamverse
+cat <<EOF | sudo tee /opt/streamverse/.env > /dev/null
+DB_HOST=<RDS_ENDPOINT>
+DB_PORT=3306
+DB_USERNAME=admin
+DB_PASSWORD=<YOUR_RDS_PASSWORD>
+TOKEN_SECRET=$(openssl rand -hex 32)
+EOF
+sudo chmod 600 /opt/streamverse/.env
 ```
 
-> **Note:** Only the frontend publishes port `80` externally. `auth-service` and `video-service` communicate privately over `streamverse-net` via Nginx.
+### Option A — Docker Compose (Recommended)
+
+```bash
+docker compose up -d --build
+```
+
+### Option B — Plain Docker CLI (No Compose Plugin Required)
+
+```bash
+docker network create streamverse-net 2>/dev/null || true
+
+docker build -t streamverse-auth ./auth-service
+docker build -t streamverse-video ./video-service
+docker build -t streamverse-frontend ./frontend
+
+docker run -d --name auth-service --restart unless-stopped \
+  --network streamverse-net -p 8081:8081 \
+  --env-file /opt/streamverse/.env streamverse-auth
+
+docker run -d --name video-service --restart unless-stopped \
+  --network streamverse-net -p 8082:8082 \
+  -v streamverse-uploads:/app/uploads \
+  --env-file /opt/streamverse/.env streamverse-video
+
+docker run -d --name frontend --restart unless-stopped \
+  --network streamverse-net -p 80:80 streamverse-frontend
+```
+
+> **Note:** `auth-service` and `video-service` share `TOKEN_SECRET` via `/opt/streamverse/.env` so stateless Bearer tokens issued by `auth-service` are verified cleanly by `video-service`.
 
 ---
 
@@ -339,18 +348,16 @@ docker run -d \
 docker ps
 curl -s http://localhost/api/auth/health
 curl -s http://localhost/api/videos/health
+curl -s http://localhost/api/payments/config | head -c 200
+curl -s http://localhost/api/videos | head -c 250
 
 # Inspect logs if needed
-docker logs --tail 50 auth-cont
-docker logs --tail 50 video-cont
-docker logs --tail 50 frontend-cont
+docker logs --tail 50 auth-service
+docker logs --tail 50 video-service
+docker logs --tail 50 frontend
 ```
 
-Open your browser at:
-
-```text
-http://<EC2_PUBLIC_IP>
-```
+**Live deployment:** [https://main-streambyprem-1.onrender.com](https://main-streambyprem-1.onrender.com) *(or your own `http://<EC2_PUBLIC_IP>`)*
 
 ---
 
@@ -411,7 +418,8 @@ kubectl get pods,svc -n streamverse
 | `DB_NAME_AUTH` | `auth-service` | `streamverse_auth_db` | Auth database name |
 | `DB_NAME_VIDEO` | `video-service` | `streamverse_video_db` | Video catalog database name |
 | `DB_USERNAME` | `auth`, `video` | `admin` | Database username |
-| `DB_PASSWORD` | `auth`, `video` | *(empty)* | Database password (inject via env / Secrets Manager) |
+| `DB_PASSWORD` | `auth`, `video` | *(empty)* | Database password (inject via `/opt/streamverse/.env` or Secrets Manager; no trailing spaces) |
+| `TOKEN_SECRET` | `auth`, `video` | *(generated per-process)* | Shared HMAC-SHA256 secret (`openssl rand -hex 32`) required across both services |
 | `UPLOAD_DIR` | `video-service` | `/app/uploads` | Container path backed by **Amazon EFS** or **EBS / Docker volume** |
 | `RAZORPAY_KEY_ID` | `auth-service` | *(optional)* | Razorpay Key ID (omit for built-in test checkout mode) |
 | `RAZORPAY_KEY_SECRET` | `auth-service` | *(optional)* | Razorpay Key Secret (server-side only) |
@@ -432,12 +440,13 @@ Because all three Dockerfiles are self-contained multi-stage builds, a Jenkins p
 
 | Issue | Likely Cause & Fix |
 | :--- | :--- |
-| `host not found in upstream "auth-service"` | Frontend started outside `streamverse-net` or backend lacks `--network-alias auth-service`. Recreate containers on the same network with aliases from Step 4. |
-| `Failed to load driver class com.mysql.cj.jdbc.Driver` | `pom.xml` missing `mysql-connector-j` or broken XML. Fix `pom.xml` and rebuild with `--no-cache`. |
-| `Communications link failure` to RDS | `streamverse-rds-sg` missing inbound `TCP 3306` from `streamverse-ec2-sg`, or wrong `DB_HOST`. Verify with `nc -zv <RDS_ENDPOINT> 3306`. |
+| `301 Moved Permanently → 404` on `/api/videos` | Trailing slash in `frontend/nginx.conf` (`location /api/videos/`). Use `location /api/videos` and `proxy_pass http://video-service:8082;` so Spring Boot 3.2.5 receives exact URIs. |
+| `Access denied for user` on RDS | Extra space at the end of `DB_PASSWORD` in `.env` or wrong password. Recreate `/opt/streamverse/.env` with no trailing spaces and restart containers. |
+| `unknown shorthand flag: 'd' in -d` on `docker compose` | Compose plugin is not installed on Ubuntu EC2. Use Option B (plain `docker build` + `docker run --env-file`) or install `docker-compose-v2`. |
+| `host not found in upstream "auth-service"` | Frontend started outside `streamverse-net` or backend lacks container name/alias `auth-service`. Recreate containers on the same network. |
+| `Communications link failure` to RDS | `streamverse-rds-sg` missing inbound `TCP 3306` (common when RDS used *"Connect to an EC2"* pointing to an older instance). Allow `TCP 3306` from your current SG / VPC CIDR `172.31.0.0/16`. |
 | `mount.nfs4: Connection timed out` on EFS | `streamverse-efs-sg` missing inbound `TCP 2049` (NFS) from `streamverse-ec2-sg`, or EFS mount target not created in your EC2 subnet's AZ. |
 | `413 Request Entity Too Large` on upload | Check `client_max_body_size 2048M;` in `frontend/nginx.conf` and `spring.servlet.multipart.max-file-size=2048MB` in `video-service/src/main/resources/application.properties`. |
-| Docker build fails with Java version mismatch | Ensure both builder and runtime stages use Java 17 (`maven:3.9-eclipse-temurin-17-alpine` and `eclipse-temurin:17-jre-alpine`). |
 | `db.t3.micro` storage error in RDS | Switch storage type from `gp2` to `gp3` in the chosen Availability Zone. |
 
 ---
@@ -445,7 +454,7 @@ Because all three Dockerfiles are self-contained multi-stage builds, a Jenkins p
 ## Production Hardening Checklist
 
 - Terminate **HTTPS** using **AWS Certificate Manager (ACM)** on an ALB (or Certbot/Let's Encrypt on EC2).
-- Store `DB_PASSWORD` and API credentials in **AWS Secrets Manager** instead of shell exports.
-- Enable **EFS Lifecycle Management** (move older inactive files to *EFS Infrequent Access* automatically to reduce storage cost further) and automated RDS snapshots.
-- Replace simple SHA-256 password hashing in the standalone Java `AuthController` with **BCrypt** (`spring-security-crypto`) and signed **JWT** tokens.
+- Store `DB_PASSWORD` and `TOKEN_SECRET` in **AWS Secrets Manager** instead of plain shell exports, and rotate credentials if ever exposed.
+- Enable **EFS Lifecycle Management** (move older inactive files to *EFS Infrequent Access* automatically) and automated RDS snapshots.
+- Upgrade salted SHA-256 password hashing in `AuthController` to **BCrypt / Argon2** (`spring-security-crypto`) for stronger key stretching.
 - Enable **CloudWatch Logs**, least-privilege IAM roles, and immutable Docker image tags (`$BUILD_NUMBER` / Git SHA).
