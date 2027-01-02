@@ -1,0 +1,43 @@
+services:
+  auth-service:
+    build: ./auth-service
+    container_name: auth-service
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    env_file:
+      - ${STREAMVERSE_ENV_FILE:-/opt/streamverse/.env}
+    networks:
+      - streamverse-net
+
+  video-service:
+    build: ./video-service
+    container_name: video-service
+    restart: unless-stopped
+    ports:
+      - "8082:8082"
+    env_file:
+      - ${STREAMVERSE_ENV_FILE:-/opt/streamverse/.env}
+    volumes:
+      - streamverse-uploads:/app/uploads
+    networks:
+      - streamverse-net
+
+  frontend:
+    build: ./frontend
+    container_name: frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - auth-service
+      - video-service
+    networks:
+      - streamverse-net
+
+volumes:
+  streamverse-uploads:
+
+networks:
+  streamverse-net:
+    driver: bridge
